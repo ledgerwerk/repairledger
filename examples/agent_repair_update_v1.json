@@ -1,0 +1,10 @@
+{
+  "schema": "repairledger.structured_repair.v1",
+  "operation": "update",
+  "repair_id": "rl:repair-0001",
+  "reason": "Add maintainer-facing validation guidance.",
+  "status": "triaged",
+  "components": {
+    "validation": "Run the lint regression suite and add a case for quoted context."
+  }
+}

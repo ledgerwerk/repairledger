@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "setuptools_scm[toml]>=8"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["repairledger*"]
+
+[tool.setuptools.package-data]
+repairledger = ["py.typed"]
+
+[project]
+name = "repairledger"
+description = "Durable repair-observation ledger and CLI for agent-discovered tool failures"
+authors = [{name = "Repairledger Contributors"}]
+maintainers = [{name = "Holger Nahrstaedt"}]
+requires-python = ">=3.10"
+readme = "README.md"
+license = "Apache-2.0"
+keywords = ["cli", "developer-tools", "llm-agents", "repair", "observability", "workflows"]
+dependencies = [
+    "typer",
+    "ledgercore>=0.2.0",
+    "PyYAML",
+    "tomli; python_version < '3.11'",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+    "Topic :: Utilities",
+]
+dynamic = ["version"]
+
+[project.scripts]
+repairledger = "repairledger.launcher:main"
+
+[project.urls]
+Homepage = "https://github.com/holgern/repairledger"
+Repository = "https://github.com/holgern/repairledger"
+Issues = "https://github.com/holgern/repairledger/issues"
+Changelog = "https://github.com/holgern/repairledger/releases"
+
+[project.optional-dependencies]
+dev = [
+    "build",
+    "mypy",
+    "pytest",
+    "pytest-xdist",
+    "ruff",
+    "twine",
+    "types-PyYAML",
+    "sphinx",
+    "myst-parser",
+    "sphinx-rtd-theme",
+]
+
+[tool.setuptools_scm]
+write_to = "repairledger/_version.py"
+version_scheme = "guess-next-dev"
+local_scheme = "node-and-date"
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers"
+testpaths = ["tests"]
+python_files = "test_*.py"
+markers = [
+    "cli: exercises the Typer CLI surface",
+    "integration: exercises multiple repairledger layers or a full lifecycle",
+    "slow: intentionally slower than normal unit tests",
+]
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_no_return = true
+warn_unreachable = true
+strict_equality = true

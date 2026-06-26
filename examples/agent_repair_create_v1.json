@@ -1,0 +1,28 @@
+{
+  "schema": "repairledger.structured_repair.v1",
+  "operation": "create",
+  "repair": {
+    "title": "Taskledger plan lint rejects 'later' in quoted context",
+    "target_tool": "taskledger",
+    "target_project": "taskledger",
+    "kind": "validation_false_positive",
+    "severity": "high",
+    "status": "observed",
+    "discovered_during": "Using taskledger skill to implement feature A",
+    "related_refs": ["tl:task-0024"],
+    "tags": ["lint", "agent-workflow"],
+    "components": {
+      "summary": "Taskledger rejected a plan because it contained the word `later` in contextual prose.",
+      "context": "The agent was entering a plan via the Taskledger skill.",
+      "tool_call": "taskledger plan set --stdin",
+      "expected_behavior": "The lint should reject vague scheduling terms only in actionable timing fields.",
+      "actual_behavior": "The lint rejected the full plan because `later` appeared in unrelated context.",
+      "reproduction": "1. Submit a plan containing `later` in a quoted example or context section.\n2. Run plan lint.\n3. Observe rejection.",
+      "impact": "The agent could not store a valid implementation plan without rewriting harmless context.",
+      "workaround": "Replace the word with a synonym before submitting the plan.",
+      "diagnosis": "The lint likely scans raw full text instead of field-aware sections.",
+      "suggested_fix": "Make the banned-term lint field-aware or ignore quoted/context sections.",
+      "validation": "Add a regression test proving `later` in context is accepted while `later` in actionable scheduling remains rejected."
+    }
+  }
+}
