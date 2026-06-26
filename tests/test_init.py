@@ -6,10 +6,14 @@ import os
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from repairledger.cli import app
 from repairledger.errors import RepairledgerError
 from repairledger.models import AppContext
 from repairledger.storage import discover_workspace, initialize_project
+
+runner = CliRunner()
 
 
 class TestInit:
@@ -62,3 +66,72 @@ class TestInit:
             assert discovered.config_path == ws.config_path
         finally:
             os.chdir(original)
+
+    def test_init_with_root_option(self, tmp_path: Path) -> None:
+        """repairledger --root PATH init initializes in PATH, not cwd."""
+        target = tmp_path / "target"
+        target.mkdir()
+        original_cwd = Path.cwd()
+        # Change to a different directory to ensure init does not use cwd
+        other = tmp_path / "other"
+        other.mkdir()
+        os.chdir(other)
+        try:
+            result = runner.invoke(
+                app,
+                ["--root", str(target), "init", "--project-name", "test-root-init"],
+                catch_exceptions=False,
+            )
+            assert result.exit_code == 0
+            assert (target / "repairledger.toml").exists()
+            assert not (other / "repairledger.toml").exists()
+        finally:
+            os.chdir(original_cwd)
+
+    def test_init_with_cwd_option(self, tmp_path: Path) -> None:
+        """repairledger --cwd PATH init initializes in the cwd path."""
+        target = tmp_path / "target"
+        target.mkdir()
+        original_cwd = Path.cwd()
+        other = tmp_path / "other"
+        other.mkdir()
+        os.chdir(other)
+        try:
+            result = runner.invoke(
+                app,
+                ["--cwd", str(target), "init", "--project-name", "test-cwd-init"],
+                catch_exceptions=False,
+            )
+            assert result.exit_code == 0
+            assert (target / "repairledger.toml").exists()
+            assert not (other / "repairledger.toml").exists()
+        finally:
+            os.chdir(original_cwd)
+
+    def test_init_root_takes_precedence_over_cwd(self, tmp_path: Path) -> None:
+        """--root takes precedence over --cwd for init."""
+        root_target = tmp_path / "root-target"
+        cwd_target = tmp_path / "cwd-target"
+        root_target.mkdir()
+        cwd_target.mkdir()
+        original_cwd = Path.cwd()
+        os.chdir(tmp_path)
+        try:
+            result = runner.invoke(
+                app,
+                [
+                    "--root",
+                    str(root_target),
+                    "--cwd",
+                    str(cwd_target),
+                    "init",
+                    "--project-name",
+                    "precedence-test",
+                ],
+                catch_exceptions=False,
+            )
+            assert result.exit_code == 0
+            assert (root_target / "repairledger.toml").exists()
+            assert not (cwd_target / "repairledger.toml").exists()
+        finally:
+            os.chdir(original_cwd)

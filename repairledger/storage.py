@@ -187,9 +187,10 @@ def initialize_project(
     project_name: str | None = None,
     repairledger_dir: str | None = None,
     hidden_config: bool = False,
+    root: Path | None = None,
 ) -> Workspace:
-    """Initialize a new repairledger workspace in the current directory."""
-    root = Path.cwd().resolve()
+    """Initialize a new repairledger workspace."""
+    root = (root or Path.cwd()).resolve()
 
     # Config filename
     if hidden_config:
@@ -479,6 +480,36 @@ def create_repair(
             remediation=[f"Valid statuses: {', '.join(sorted(VALID_STATUSES))}"],
         )
 
+    # Preflight: validate component keys before allocating an ID or writing files
+    specs = default_component_specs()
+    if component_texts:
+        for key in component_texts:
+            if key not in specs:
+                raise RepairledgerError(
+                    code="unknown_component",
+                    message=f"Unknown component: '{key}'.",
+                    remediation=[
+                        f"Known components: {', '.join(sorted(specs.keys()))}"
+                    ],
+                )
+
+    # Preflight: observed status guardrails before allocating an ID or writing files
+    if status == "observed":
+        from repairledger.guardrails import validate_observed_contents
+
+        probe_meta: dict[str, Any] = {
+            "target_tool": target_tool,
+            "observation_kind": observation_kind,
+            "severity": severity,
+        }
+        issues = validate_observed_contents(component_texts or {}, probe_meta)
+        if issues:
+            raise RepairledgerError(
+                code="guardrails_failed",
+                message="Guardrails failed for observed status.",
+                remediation=issues,
+            )
+
     repair_id = allocate_repair_id(workspace)
     r_dir = repair_dir(workspace, repair_id)
     r_dir.mkdir(parents=True, exist_ok=True)
@@ -504,17 +535,8 @@ def create_repair(
         meta["tags"] = tags
 
     # Write component files
-    specs = default_component_specs()
     if component_texts:
         for key, text in component_texts.items():
-            if key not in specs:
-                raise RepairledgerError(
-                    code="unknown_component",
-                    message=f"Unknown component: '{key}'.",
-                    remediation=[
-                        f"Known components: {', '.join(sorted(specs.keys()))}"
-                    ],
-                )
             comp_path = r_dir / specs[key].path
             atomic.atomic_write_text(comp_path, text, normalize=True, fsync=False)
 
@@ -554,7 +576,7 @@ def create_repair(
     snap_dir.mkdir(parents=True, exist_ok=True)
     yamlio.write_yaml(snap_dir / "repair.yaml", meta, atomic=True)
     (snap_dir / "components").mkdir(exist_ok=True)
-    for key, cspec in specs.items():
+    for _key, cspec in specs.items():
         comp_path = r_dir / cspec.path
         if comp_path.exists():
             text = ledger_io.read_text(comp_path, normalize=True)
@@ -891,7 +913,7 @@ def _write_version_snapshot(
 
     # Write components
     (snap_dir / "components").mkdir(exist_ok=True)
-    for key, cspec in specs.items():
+    for _key, cspec in specs.items():
         comp_path = repair_dir_path / cspec.path
         if comp_path.exists():
             text = ledger_io.read_text(comp_path, normalize=True)
@@ -1289,7 +1311,8 @@ def compute_next_action(
                     "next_item": "fill_component",
                     "component": key,
                     "reason": f"Required component '{key}' is empty.",
-                    "next_command": f"repairledger repair component set {key} --stdin --repair {rid}",
+                    "next_command": "repairledger repair component set"
+                    f" {key} --stdin --repair {rid}",
                 }
 
     # Check guardrails if trying to reach observed

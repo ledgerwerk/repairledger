@@ -41,6 +41,89 @@ def load_bundle(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(raw))
 
 
+def _validate_create_bundle(
+    repair_data: dict[str, Any],
+) -> list[str]:
+    """Validate a create bundle's repair data."""
+    issues: list[str] = []
+
+    if not isinstance(repair_data, dict):
+        issues.append("repair must be an object for create operations.")
+        return issues
+
+    if not repair_data.get("title"):
+        issues.append("repair.title is required.")
+    if not repair_data.get("target_tool"):
+        issues.append("repair.target_tool is required.")
+    if not repair_data.get("kind"):
+        issues.append("repair.kind is required.")
+    if not repair_data.get("severity"):
+        issues.append("repair.severity is required.")
+
+    kind = repair_data.get("kind", "")
+    if kind and kind not in VALID_OBSERVATION_KINDS:
+        issues.append(
+            f"Unknown kind '{kind}'. "
+            f"Valid: {', '.join(sorted(VALID_OBSERVATION_KINDS))}."
+        )
+
+    severity = repair_data.get("severity", "")
+    if severity and severity not in VALID_SEVERITIES:
+        issues.append(
+            f"Unknown severity '{severity}'. "
+            f"Valid: {', '.join(sorted(VALID_SEVERITIES))}."
+        )
+
+    status = repair_data.get("status", "new")
+    if status and status not in VALID_STATUSES:
+        issues.append(
+            f"Unknown status '{status}'. Valid: {', '.join(sorted(VALID_STATUSES))}."
+        )
+
+    related_refs = repair_data.get("related_refs")
+    if related_refs is not None and not isinstance(related_refs, list):
+        issues.append("repair.related_refs must be an array of strings.")
+    tags = repair_data.get("tags")
+    if tags is not None and not isinstance(tags, list):
+        issues.append("repair.tags must be an array of strings.")
+
+    components = repair_data.get("components", {})
+    if components:
+        known_keys = {c[0] for c in COMPONENT_DEFINITIONS}
+        for key in components:
+            if key not in known_keys:
+                issues.append(f"Unknown component key '{key}'.")
+
+    return issues
+
+
+def _validate_update_bundle(
+    bundle: dict[str, Any],
+) -> list[str]:
+    """Validate an update bundle."""
+    issues: list[str] = []
+
+    if not bundle.get("repair_id"):
+        issues.append("repair_id is required for update operations.")
+    if not bundle.get("reason"):
+        issues.append("reason is required for update operations.")
+
+    components = bundle.get("components", {})
+    if components:
+        known_keys = {c[0] for c in COMPONENT_DEFINITIONS}
+        for key in components:
+            if key not in known_keys:
+                issues.append(f"Unknown component key '{key}'.")
+
+    status = bundle.get("status")
+    if status and status not in VALID_STATUSES:
+        issues.append(
+            f"Unknown status '{status}'. Valid: {', '.join(sorted(VALID_STATUSES))}."
+        )
+
+    return issues
+
+
 def validate_structured_repair_bundle(
     bundle: dict[str, Any],
     workspace: Any = None,
@@ -62,76 +145,9 @@ def validate_structured_repair_bundle(
         issues.append("operation must be 'create' or 'update'.")
 
     if operation == "create":
-        repair_data = bundle.get("repair")
-        if not isinstance(repair_data, dict):
-            issues.append("repair must be an object for create operations.")
-            return issues
-
-        if not repair_data.get("title"):
-            issues.append("repair.title is required.")
-        if not repair_data.get("target_tool"):
-            issues.append("repair.target_tool is required.")
-        if not repair_data.get("kind"):
-            issues.append("repair.kind is required.")
-        if not repair_data.get("severity"):
-            issues.append("repair.severity is required.")
-
-        kind = repair_data.get("kind", "")
-        if kind and kind not in VALID_OBSERVATION_KINDS:
-            issues.append(
-                f"Unknown kind '{kind}'. "
-                f"Valid: {', '.join(sorted(VALID_OBSERVATION_KINDS))}."
-            )
-
-        severity = repair_data.get("severity", "")
-        if severity and severity not in VALID_SEVERITIES:
-            issues.append(
-                f"Unknown severity '{severity}'. "
-                f"Valid: {', '.join(sorted(VALID_SEVERITIES))}."
-            )
-
-        status = repair_data.get("status", "new")
-        if status and status not in VALID_STATUSES:
-            issues.append(
-                f"Unknown status '{status}'. "
-                f"Valid: {', '.join(sorted(VALID_STATUSES))}."
-            )
-
-        # related_refs and tags must be arrays
-        related_refs = repair_data.get("related_refs")
-        if related_refs is not None and not isinstance(related_refs, list):
-            issues.append("repair.related_refs must be an array of strings.")
-        tags = repair_data.get("tags")
-        if tags is not None and not isinstance(tags, list):
-            issues.append("repair.tags must be an array of strings.")
-
-        # Components must be known
-        components = repair_data.get("components", {})
-        if components:
-            known_keys = {c[0] for c in COMPONENT_DEFINITIONS}
-            for key in components:
-                if key not in known_keys:
-                    issues.append(f"Unknown component key '{key}'.")
-
+        issues.extend(_validate_create_bundle(bundle.get("repair", {})))
     elif operation == "update":
-        if not bundle.get("repair_id"):
-            issues.append("repair_id is required for update operations.")
-        if not bundle.get("reason"):
-            issues.append("reason is required for update operations.")
-
-        components = bundle.get("components", {})
-        if components:
-            known_keys = {c[0] for c in COMPONENT_DEFINITIONS}
-            for key in components:
-                if key not in known_keys:
-                    issues.append(f"Unknown component key '{key}'.")
-
-        status = bundle.get("status")
-        if status and status not in VALID_STATUSES:
-            issues.append(
-                f"Unknown status '{status}'. "
-                f"Valid: {', '.join(sorted(VALID_STATUSES))}."
-            )
+        issues.extend(_validate_update_bundle(bundle))
 
     return issues
 

@@ -40,7 +40,7 @@ def select_repairs(
     statuses: set[str] | None = None,
     include_archived: bool = False,
 ) -> list[Repair]:
-    """Select repairs matching filters, sorted by severity then status then updated_at."""
+    """Select repairs matching filters, sorted by severity/status/updated_at."""
     if statuses is None:
         statuses = DEFAULT_REPORT_STATUSES
     if not include_archived:

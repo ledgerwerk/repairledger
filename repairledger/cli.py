@@ -34,6 +34,7 @@ from repairledger.storage import (
     create_repair,
     diff_versions,
     doctor,
+    get_active_repair_id,
     initialize_project,
     list_repairs,
     list_versions,
@@ -128,10 +129,8 @@ def _main_callback(
     """Repairledger CLI."""
     global _global_json, _global_root, _global_cwd
     _global_json = json
-    if root is not None:
-        _global_root = root
-    if cwd is not None:
-        _global_cwd = cwd
+    _global_root = root
+    _global_cwd = cwd
 
     if version:
         print(f"repairledger {__version__}")
@@ -161,10 +160,12 @@ def init(
     """Initialize a new repairledger workspace."""
     command = "init"
     try:
+        ctx = _app_ctx()
         ws = initialize_project(
             project_name=project_name,
             repairledger_dir=repairledger_dir,
             hidden_config=hidden_config,
+            root=ctx.root or ctx.cwd,
         )
         _handle_result(
             command,
@@ -197,7 +198,7 @@ def status(
         else:
             print("Workspace: not initialized")
         if check:
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=1) from None
         return
 
     counts = repair_status_counts(ws)
@@ -207,7 +208,7 @@ def status(
             "workspace": True,
             "config": str(ws.config_path),
             "storage": str(ws.storage_path),
-            "active_repair": str(ws.storage_path),
+            "active_repair": get_active_repair_id(ws),
             "repairs": counts,
         }
         print(_json_result(command, result))
@@ -309,7 +310,7 @@ def info(
 # ---- doctor ------------------------------------------------------------------
 
 
-@app.command()
+@app.command(name="doctor")
 def doctor_cmd() -> None:
     """Run workspace diagnostics."""
     command = "doctor"
@@ -321,7 +322,7 @@ def doctor_cmd() -> None:
             print(_json_result(command, {"ok": False, "issues": [e.message]}))
         else:
             print(f"Issues: {e.message}")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from None
 
     if _global_json:
         print(_json_result(command, diag))
@@ -394,10 +395,10 @@ def log(
     discovered_during: str | None = typer.Option(
         None, "--discovered-during", help="What was happening when discovered."
     ),
-    related_ref: list[str] | None = typer.Option(
+    related_ref: list[str] | None = typer.Option(  # noqa: B008
         None, "--related-ref", help="Related reference (repeatable)."
     ),
-    tag: list[str] | None = typer.Option(None, "--tag", help="Tag (repeatable)."),
+    tag: list[str] | None = typer.Option(None, "--tag", help="Tag (repeatable)."),  # noqa: B008
     summary: str | None = typer.Option(None, "--summary"),
     context: str | None = typer.Option(None, "--context"),
     tool_call: str | None = typer.Option(None, "--tool-call"),
@@ -451,16 +452,6 @@ def log(
             component_texts=component_texts or None,
         )
 
-        # Validate if observed
-        if status == "observed":
-            issues = validate_repair(repair, for_observed=True)
-            if issues:
-                raise RepairledgerError(
-                    code="guardrails_failed",
-                    message="Guardrails failed for observed repair.",
-                    remediation=issues,
-                )
-
     except RepairledgerError as e:
         _handle_error(command, e)
         return
@@ -503,7 +494,7 @@ def activate(
 
 @repair_app.command("list")
 def list_cmd(
-    status_filter: list[str] | None = typer.Option(
+    status_filter: list[str] | None = typer.Option(  # noqa: B008
         None, "--status", help="Filter by status (repeatable)."
     ),
     target_tool: str | None = typer.Option(
@@ -628,7 +619,7 @@ def show(
 # ---- repair status -----------------------------------------------------------
 
 
-@repair_app.command()
+@repair_app.command(name="status")
 def status_cmd(
     repair_id: str | None = typer.Argument(
         None, help="Repair ID (uses active if omitted)."
@@ -777,7 +768,7 @@ def export(
 # ---- repair validate ---------------------------------------------------------
 
 
-@repair_app.command()
+@repair_app.command(name="validate")
 def validate_cmd(
     repair_id: str | None = typer.Argument(
         None, help="Repair ID (uses active if omitted)."
@@ -850,7 +841,7 @@ def versions(
 # ---- repair diff -------------------------------------------------------------
 
 
-@repair_app.command()
+@repair_app.command(name="diff")
 def diff_cmd(
     repair_id: str | None = typer.Argument(
         None, help="Repair ID (uses active if omitted)."
@@ -1101,7 +1092,7 @@ def build_report_cmd(
     target_project: str | None = typer.Option(
         None, "--target-project", help="Filter by target project."
     ),
-    status_filter: list[str] | None = typer.Option(
+    status_filter: list[str] | None = typer.Option(  # noqa: B008
         None, "--status", help="Include status (repeatable)."
     ),
     out: str | None = typer.Option(None, "--out", help="Output file path."),
@@ -1147,7 +1138,7 @@ def export_report_cmd(
     target_project: str | None = typer.Option(
         None, "--target-project", help="Filter by target project."
     ),
-    status_filter: list[str] | None = typer.Option(
+    status_filter: list[str] | None = typer.Option(  # noqa: B008
         None, "--status", help="Include status (repeatable)."
     ),
     out: str | None = typer.Option(None, "--out", help="Output file path."),

@@ -1,7 +1,7 @@
 name: Run tests
 on: [push]
 jobs:
-  run:
+  test:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -26,3 +26,34 @@ jobs:
       env:
         PYTHONFAULTHANDLER: "1"
       run: python -X faulthandler -m pytest -vv
+
+  release-contract:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@master
+    - name: Setup Python
+      uses: actions/setup-python@master
+      with:
+        python-version: "3.12"
+    - name: Install dev dependencies
+      run: pip install -e ".[dev]"
+    - name: Run tests
+      run: python -m pytest -q
+    - name: Lint
+      run: python -m ruff check .
+    - name: Type check
+      run: python -m mypy repairledger
+    - name: Build packages
+      run: python -m build --sdist --wheel
+    - name: Check packages
+      run: python -m twine check dist/*
+    - name: Install wheel
+      run: python -m pip install --force-reinstall dist/*.whl
+    - name: CLI smoke checks
+      run: |
+        repairledger --version
+        repairledger --help
+        repairledger doctor --help
+        repairledger repair status --help
+        repairledger repair validate --help
+        repairledger repair diff --help

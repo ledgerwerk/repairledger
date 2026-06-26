@@ -203,6 +203,22 @@ Version is derived from Git tags via `setuptools_scm`. The `_version.py` file is
 - Tag a commit: `git tag v0.1.0`
 - Build: `python -m build --sdist --wheel`
 
+## Repository layout
+
+```
+repairledger/
+  repairledger/        Python package (shipped in wheel)
+  tests/               Test suite
+  skills/              Agent skill files (repository-only, not in wheel)
+  docs/                Documentation
+  examples/            Usage examples
+```
+
+The `skills/repairledger/` directory contains coding-agent skill documentation.
+These files are available from the Git repository but are **not** included in
+PyPI wheel distributions. CLIs and editors that consume agent skills should
+source them from the repository.
+
 ## Development commands
 
 ```bash

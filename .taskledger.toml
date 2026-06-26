@@ -7,9 +7,9 @@ project_uuid = "f04f553d-0aa7-489f-8904-4a035eedd200"
 project_name = "repairledger"
 
 # Taskledger branch-scoped state. This block is intentionally safe to commit.
-ledger_ref = 'main'
-ledger_parent_ref = ''
-ledger_next_task_number = 1
+ledger_ref = "main"
+ledger_parent_ref = ""
+ledger_next_task_number = 2
 ledger_branch_guard = "off"
 
 # Cross-ledger identity. Local record IDs stay unchanged; global refs are derived.

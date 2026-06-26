@@ -79,4 +79,4 @@ def normalize_repair_selector(value: str, *, ledger_code: str) -> str:
         )
         return ref.local_id
     except Exception:
-        raise ValueError(f"Cannot parse repair selector: {value}")
+        raise ValueError(f"Cannot parse repair selector: {value}") from None

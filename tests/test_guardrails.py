@@ -116,14 +116,23 @@ class TestGuardrails:
 
     def test_observed_accepts_valid_example(self) -> None:
         contents = {
-            "summary": "Taskledger rejected a plan because it contained the word `later` in contextual prose.",
+            "summary": (
+                "Taskledger rejected a plan because it contained "
+                "the word `later` in contextual prose."
+            ),
             "context": "The agent was entering a plan via the Taskledger skill.",
             "tool_call": "taskledger plan set --stdin",
             "expected_behavior": "Accept contextual use of the term.",
             "actual_behavior": "Rejected the full plan.",
-            "reproduction": "1. Submit plan with `later` in quoted context.\n2. Run lint.\n3. Observe rejection.",
+            "reproduction": (
+                "1. Submit plan with `later` in quoted context.\n"
+                "2. Run lint.\n"
+                "3. Observe rejection."
+            ),
             "impact": "Blocks agent plan entry without content rewrite.",
-            "suggested_fix": "Make the banned-term lint field-aware or ignore quoted sections.",
+            "suggested_fix": (
+                "Make the banned-term lint field-aware or ignore quoted sections."
+            ),
         }
         metadata = {
             "target_tool": "taskledger",
