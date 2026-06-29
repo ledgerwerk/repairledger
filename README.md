@@ -8,7 +8,8 @@ Repairledger is a Python CLI that lets coding agents log durable repair observat
 
 - Repairledger stores **repair observations only**.
 - Each observation is a structured record with modular Markdown components, version snapshots, and rendered artifacts.
-- Observations are stored locally, versioned after every mutation, and exportable as standalone Markdown files or an aggregate report.
+- Repairledger is **user-global**: a single config at `~/.config/ledger/repairledger.toml` and a single data path at `~/.local/share/ledger/repairledger/`. Agents in any repository can log observations without writing into the current source tree.
+- Observations are versioned after every mutation and exportable as standalone Markdown files or an aggregate report.
 - Repairledger does **not** replace issue trackers, test runners, task ledgers, or source code fixes.
 
 ## Installation
@@ -28,13 +29,13 @@ pip install -e .
 ## Quick start for agents
 
 ```bash
-# Check workspace status
+# Check global status from anywhere
 repairledger --json status
 
-# Initialize a workspace
+# Initialize the user-global config and data path
 repairledger init
 
-# Log an observation
+# Log an observation from inside any repository
 repairledger log \
   --title "Tool rejects valid input" \
   --target-tool mytool \
@@ -50,12 +51,14 @@ repairledger log \
   --suggested-fix "Make the validation field-aware." \
   --status observed
 
-# Build rendered artifacts
-repairledger repair build
+# Build rendered artifacts (the global data path receives the output)
+repairledger repair build --repair repair-0001
 
-# Export aggregate report
+# Export the aggregate report to the global data path's exports/ directory
 repairledger report export
 ```
+
+> Do not initialize Repairledger inside the current source repository. Repairledger is user-global. If `repairledger --json status` reports missing config, run `repairledger init`; it creates the global config and data path under `~/.config/ledger/` and `~/.local/share/ledger/repairledger/`.
 
 ## Example: Taskledger lint false positive
 
@@ -63,9 +66,11 @@ repairledger report export
 repairledger --json status
 repairledger init
 
+# Working from inside any source repo (e.g. planledger)
 repairledger log \
   --title "Taskledger plan lint rejects 'later' in quoted context" \
   --target-tool taskledger \
+  --target-project taskledger \
   --kind validation_false_positive \
   --severity high \
   --summary "Taskledger rejected a plan because it contained the word 'later' in contextual prose." \
@@ -78,29 +83,29 @@ repairledger log \
   --suggested-fix "Make the banned-term lint field-aware or ignore quoted/context sections." \
   --status observed
 
-repairledger repair build
+repairledger repair build --repair repair-0001
 repairledger report export
 ```
 
 ## CLI command surface
 
 ```
-repairledger [--root PATH] [--cwd PATH] [--json] [--version] COMMAND
+repairledger [--cwd PATH] [--json] [--version] COMMAND
 
-  init                          Initialize a workspace
-  status                        Show workspace status
-  info                          Show workspace or repair info
-  doctor                        Run workspace diagnostics
+  init                          Initialize the user-global config and data path
+  status                        Show global Repairledger status
+  info                          Show global config or repair info
+  doctor                        Run global diagnostics
   next-action [REPAIR_ID]       Show next recommended action
   log                           Convenience repair logging
 
   repair activate REPAIR_ID     Set active repair
   repair list                   List repairs
   repair show [REPAIR_ID]       Show a repair
-  repair status [REPAIR_ID]     Change repair status
+  repair status [REPAIR_ID]     Change repair status (requires --repair when >1 repairs exist)
   repair archive [REPAIR_ID]    Archive a repair
   repair build [REPAIR_ID]      Build rendered artifacts
-  repair export [REPAIR_ID]     Export repair Markdown
+  repair export [REPAIR_ID]     Export repair Markdown to the global exports/ directory
   repair validate [REPAIR_ID]   Validate a repair
   repair versions [REPAIR_ID]   List versions
   repair diff [REPAIR_ID]       Diff two versions
@@ -108,12 +113,24 @@ repairledger [--root PATH] [--cwd PATH] [--json] [--version] COMMAND
 
   repair component list         List components
   repair component show KEY     Show a component
-  repair component set KEY      Set a component
-  repair component append KEY   Append to a component
+  repair component set KEY      Set a component (requires --repair when >1 repairs exist)
+  repair component append KEY   Append to a component (requires --repair when >1 repairs exist)
 
-  report build                  Build aggregate report (to storage)
-  report export                 Export aggregate report (to workspace root)
+  report build                  Build aggregate report (to global reports/ directory)
+  report export                 Export aggregate report (to global exports/ directory)
 ```
+
+### Deprecated CLI options
+
+| Option                | Status          | Replacement                                       |
+| --------------------- | --------------- | ------------------------------------------------- |
+| `--root PATH`         | deprecated      | Invocation context only; not used for discovery   |
+| `--project-name NAME` | ignored         | The global config no longer has a project section  |
+| `--repairledger-dir`  | deprecated      | Use `--data-path`                                 |
+| `--hidden-config`     | rejected        | The global config is always `repairledger.toml`   |
+
+Set `REPAIRLEDGER_CONFIG=/absolute/path/to/rl.toml` to point at a custom config
+file; it must be an absolute path after `~` expansion.
 
 ## Structured bundle examples
 
@@ -164,37 +181,45 @@ JSON
 ## Report export workflow
 
 ```bash
+# Writes ~/.local/share/ledger/repairledger/exports/repairledger-report.md
 repairledger report export
-# Writes WORKSPACE_ROOT/repairledger-report.md
 
 repairledger report export --target-tool taskledger
 # Filters by tool
 ```
 
-## Storage layout
+## Global storage layout
 
 ```
-<workspace root>/
+~/.config/ledger/
   repairledger.toml
-  .repairledger/
-    storage.yaml
-    repairs/
-      repair-0001/
-        repair.yaml
-        components/
-          00-summary.md
-          10-context.md
-          ...
-        rendered/
-          latest.md
-          repair-0001-v0003.md
-        versions/
-          v0001/
-          v0002/
-          ...
-    reports/
-      repairledger-report.md
+
+~/.local/share/ledger/repairledger/
+  storage.yaml
+  repairs/
+    repair-0001/
+      repair.yaml
+      components/
+        00-summary.md
+        10-context.md
+        ...
+      rendered/
+        latest.md
+        repair-0001-v0003.md
+      versions/
+        v0001/
+        v0002/
+        ...
+  reports/
+    repairledger-report.md
+  exports/
+    repairledger-report.md
+    repair-0001.md
 ```
+
+Set `XDG_CONFIG_HOME` or `XDG_DATA_HOME` to relocate the config or data path.
+`REPAIRLEDGER_CONFIG=/absolute/path/to/rl.toml` overrides the config file
+location.
 
 ## Dynamic versioning
 
@@ -222,6 +247,7 @@ source them from the repository.
 ## Development commands
 
 ```bash
+python -m compileall -q repairledger tests
 python -m pytest -q
 python -m ruff check .
 python -m mypy repairledger

@@ -9,11 +9,13 @@ from ledgercore.frontmatter import render_front_matter_text
 
 from repairledger.constants import (
     DEFAULT_REPORT_STATUSES,
+    DEFAULT_REPORTS_DIRNAME,
     REPAIRLEDGER_REPORT_SCHEMA,
 )
 from repairledger.identity import repair_global_ref
 from repairledger.models import Repair, Workspace
 from repairledger.storage import (
+    exports_dir,
     latest_rendered_path,
     list_repairs,
     load_component_contents,
@@ -271,11 +273,9 @@ def render_report_markdown(
         body,
         key_order=key_order,
     )
-
-
 def _report_default_path(workspace: Workspace) -> Path:
     """Return the default report path in the storage directory."""
-    return workspace.repairledger_dir / "reports" / "repairledger-report.md"
+    return workspace.repairledger_dir / DEFAULT_REPORTS_DIRNAME / "repairledger-report.md"
 
 
 def build_report(
@@ -329,7 +329,12 @@ def export_report(
     statuses: set[str] | None = None,
     out: Path | None = None,
 ) -> dict[str, Any]:
-    """Export a report to the workspace root."""
+    """Export a report to the global data path's exports directory.
+
+    Default output: ``<data path>/exports/repairledger-report.md``. Pass
+    ``--out`` to override the destination. The parent directory is created
+    if missing.
+    """
     repairs = select_repairs(
         workspace,
         target_tool=target_tool,
@@ -346,8 +351,9 @@ def export_report(
     if out is not None:
         out_path = Path(out)
     else:
-        out_path = workspace.root / "repairledger-report.md"
+        out_path = exports_dir(workspace) / "repairledger-report.md"
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(rendered)
 
     return {

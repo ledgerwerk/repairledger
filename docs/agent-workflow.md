@@ -1,12 +1,21 @@
 # Agent workflow
 
+Repairledger is a **user-global** ledger. Run `repairledger init` once on
+each new machine; it creates the global config and data path. From then on,
+log observations from any repository without writing into the current source
+tree.
+
+> Do not initialize Repairledger inside the current source repository.
+> If `repairledger --json status` reports missing config, run
+> `repairledger init` to create the user-global config and data path.
+
 ## Normal observation logging
 
 ```bash
-# Check workspace status
+# Check global status
 repairledger --json status
 
-# Initialize
+# Initialize the global config and data path (once per machine)
 repairledger init
 
 # Create via structured bundle
@@ -42,10 +51,10 @@ JSON
 # Validate
 repairledger repair validate --repair repair-0001 --for-observed
 
-# Build
+# Build rendered artifacts in the global data path
 repairledger repair build --repair repair-0001
 
-# Export report
+# Export the aggregate report
 repairledger report export
 ```
 
@@ -67,3 +76,6 @@ repairledger log \
   --suggested-fix "Make field-aware." \
   --status observed
 ```
+
+`repairledger log` returns the new repair ID. Capture it and pass it
+explicitly to later mutating commands when multiple repairs exist.

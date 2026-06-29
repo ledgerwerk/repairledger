@@ -9,47 +9,46 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from repairledger.cli import app
-from repairledger.storage import initialize_project
+from repairledger.storage import create_repair, initialize_project
 
 runner = CliRunner()
 
 
 class TestCliJsonContract:
-    def test_root_json_emits_envelope(self, tmp_path: Path) -> None:
-        """Root --json emits {ok, command, result, events} on success."""
-        original = Path.cwd()
-        os.chdir(tmp_path)
-        try:
-            initialize_project(project_name="test-project")
-            # The status command may have path objects; let's use a simpler approach
-            # by moving out of the chdir scope
-        finally:
-            os.chdir(original)
+    def test_status_from_unrelated_repo_uses_global_config(
+        self,
+        tmp_path: Path,
+        isolated_global_repairledger: dict[str, Path],
+    ) -> None:
+        """`status` from an unrelated repo finds the global config."""
+        initialize_project()
+        repo = tmp_path / "planledger"
+        repo.mkdir()
 
         result = runner.invoke(
-            app, ["--root", str(tmp_path), "--json", "status"], catch_exceptions=False
+            app,
+            ["--cwd", str(repo), "--json", "status"],
+            catch_exceptions=False,
         )
-        assert result.exit_code == 0
+
+        assert result.exit_code == 0, result.stdout
+        data = json.loads(result.stdout)
+        assert data["result"]["workspace"] is True
+        assert data["result"]["config"] == str(isolated_global_repairledger["config_path"])
+        assert data["result"]["data_path"] == str(isolated_global_repairledger["data_path"])
+        assert data["result"]["storage"] == str(
+            isolated_global_repairledger["data_path"] / "storage.yaml"
+        )
+
+    def test_error_emits_envelope(self, isolated_global_repairledger: dict[str, Path]) -> None:
+        """Missing config without override returns workspace: false."""
+        result = runner.invoke(app, ["--json", "status"], catch_exceptions=False)
         data = json.loads(result.stdout)
         assert data["ok"] is True
-        assert data["command"] == "status"
-        assert "result" in data
-
-    def test_error_emits_envelope(self, tmp_path: Path) -> None:
-        """Errors emit {ok, command, error}."""
-        original = Path.cwd()
-        os.chdir(tmp_path)
-        try:
-            result = runner.invoke(app, ["--json", "status"], catch_exceptions=False)
-            data = json.loads(result.stdout)
-            assert data["ok"] is True  # status gracefully handles missing workspace
-            assert "result" in data
-        finally:
-            os.chdir(original)
+        assert data["result"]["workspace"] is False
 
     def test_no_command_local_json_flags(self) -> None:
         """Command-local JSON flags do not exist."""
-        # Check that repair commands don't have their own --json
         result = runner.invoke(app, ["repair", "list", "--help"])
         assert "--json" not in result.stdout
 
@@ -64,32 +63,80 @@ class TestCliJsonContract:
             result = runner.invoke(app, args)
             assert result.exit_code == 0, result.output
 
-    def test_json_status_active_repair(self, tmp_path: Path) -> None:
+    def test_json_status_active_repair(
+        self, isolated_global_repairledger: dict[str, Path]
+    ) -> None:
         """JSON status returns the active repair ID, not the storage path."""
-        import os as _os
-
-        original = Path.cwd()
-        _os.chdir(tmp_path)
-        try:
-            from repairledger.storage import create_repair, initialize_project
-
-            ws = initialize_project(project_name="test-project")
-            create_repair(
-                ws,
-                title="Test",
-                target_tool="test-tool",
-                observation_kind="tool_failure",
-                severity="low",
-            )
-        finally:
-            _os.chdir(original)
+        ws = initialize_project()
+        create_repair(
+            ws,
+            title="Test",
+            target_tool="test-tool",
+            observation_kind="tool_failure",
+            severity="low",
+        )
 
         result = runner.invoke(
-            app,
-            ["--root", str(tmp_path), "--json", "status"],
-            catch_exceptions=False,
+            app, ["--json", "status"], catch_exceptions=False
         )
         assert result.exit_code == 0
         data = json.loads(result.stdout)
         assert data["result"]["active_repair"] == "repair-0001"
-        assert data["result"]["active_repair"] != str(tmp_path)
+
+    def test_status_human_uses_data_path_label(
+        self, isolated_global_repairledger: dict[str, Path]
+    ) -> None:
+        """Human status output mentions 'Data path' rather than the local root."""
+        initialize_project()
+        result = runner.invoke(app, ["status"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert "Data path" in result.stdout
+        assert "Repairledger: initialized" in result.stdout
+
+    def test_status_missing_config_without_override(
+        self, isolated_global_repairledger: dict[str, Path]
+    ) -> None:
+        """`status` without a global config reports uninitialized, exit 0."""
+        result = runner.invoke(app, ["status"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert "not initialized" in result.stdout.lower()
+
+    def test_init_emits_config_data_path_storage(
+        self, isolated_global_repairledger: dict[str, Path]
+    ) -> None:
+        """`init --json` returns config, data_path, and storage fields."""
+        result = runner.invoke(app, ["--json", "init"], catch_exceptions=False)
+        assert result.exit_code == 0, result.stdout
+        data = json.loads(result.stdout)
+        result_dict = data["result"]
+        assert result_dict["status"] == "initialized"
+        assert "config" in result_dict
+        assert "data_path" in result_dict
+        assert "storage" in result_dict
+        # storage is the full path to storage.yaml, not just the directory.
+        assert result_dict["storage"].endswith("storage.yaml")
+
+    def test_init_writes_to_global_paths(
+        self, isolated_global_repairledger: dict[str, Path]
+    ) -> None:
+        """`init` without cwd writes to the global config and data paths."""
+        result = runner.invoke(app, ["init"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert isolated_global_repairledger["config_path"].exists()
+        assert isolated_global_repairledger["data_path"].exists()
+
+    def test_status_with_explicit_invalid_override(
+        self, isolated_global_repairledger: dict[str, Path]
+    ) -> None:
+        """With REPAIRLEDGER_CONFIG set to a missing file, status returns a structured error."""
+        try:
+            os.environ["REPAIRLEDGER_CONFIG"] = str(
+                isolated_global_repairledger["config_home"] / "absent.toml"
+            )
+            result = runner.invoke(app, ["--json", "status"], catch_exceptions=False)
+            assert result.exit_code != 0
+            data = json.loads(result.stdout)
+            assert data["ok"] is False
+            assert data["error"]["code"] == "config_not_found"
+        finally:
+            os.environ.pop("REPAIRLEDGER_CONFIG", None)

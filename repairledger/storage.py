@@ -1,28 +1,42 @@
-"""Filesystem storage for Repairledger records."""
+"""Filesystem storage for Repairledger records.
+
+Repairledger uses a single user-global config and data path. Local repository
+configs are never discovered implicitly; explicit overrides are only honored
+via the absolute ``REPAIRLEDGER_CONFIG`` environment variable.
+"""
 
 from __future__ import annotations
 
 import difflib
+import os
 import sys
 from pathlib import Path
+from types import TracebackType
 
 if sys.version_info >= (3, 11):
     import tomllib
-else:
+else:  # pragma: no cover - covered by Python version branch
     import tomli as tomllib
 from typing import Any, cast
 
 from ledgercore import atomic, hashing, yamlio
 from ledgercore import io as ledger_io
-from ledgercore import paths as ledger_paths
 from ledgercore import time as ledger_time
 
 from repairledger.constants import (
     COMPONENT_DEFINITIONS,
-    DEFAULT_REPAIRLEDGER_CONFIG_FILENAME,
-    DEFAULT_REPAIRLEDGER_DIR,
-    REPAIRLEDGER_CONFIG_FILENAMES,
+    CONFIG_VERSION,
+    DATA_LOCK_FILENAME,
+    DEFAULT_DATA_SUBDIR,
+    DEFAULT_EXPORTS_DIRNAME,
+    DEFAULT_GLOBAL_CONFIG_FILENAME,
+    DEFAULT_REPAIRS_DIRNAME,
+    DEFAULT_REPORTS_DIRNAME,
+    GLOBAL_CONFIG_ENV,
+    INIT_LOCK_SUFFIX,
+    LOCK_TIMEOUT_SECONDS,
     STORAGE_FILENAME,
+    SUPPORTED_CONFIG_VERSIONS,
     VALID_OBSERVATION_KINDS,
     VALID_SEVERITIES,
     VALID_STATUSES,
@@ -72,16 +86,14 @@ def ordered_component_keys(specs: dict[str, ComponentSpec] | None = None) -> lis
 
 def component_spec(component: str) -> ComponentSpec:
     """Get the ComponentSpec for a single component."""
-    for key, path, title, order, required in COMPONENT_DEFINITIONS:
-        if key == component:
-            return ComponentSpec(
-                key=key, path=path, title=title, order=order, required=required
-            )
+    specs = default_component_specs()
+    if component in specs:
+        return specs[component]
     raise RepairledgerError(
         code="unknown_component",
         message=f"Unknown component: '{component}'.",
         remediation=[
-            f"Known components: {', '.join(c[0] for c in COMPONENT_DEFINITIONS)}"
+            f"Known components: {', '.join(sorted(specs.keys()))}"
         ],
     )
 
@@ -105,13 +117,136 @@ def read_input_text(
     )
 
 
+# ---- global path helpers ------------------------------------------------------
+
+
+def _absolute_env_path(name: str, raw: str) -> Path:
+    """Expand ``~`` and require the result to be an absolute path."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise RepairledgerError(
+            code="invalid_environment_path",
+            message=f"{name} must be an absolute path.",
+            remediation=[f"Set {name} to an absolute path or unset it."],
+        )
+    return path.resolve()
+
+
+def _xdg_base(name: str, fallback: Path) -> Path:
+    """Return an XDG base directory, validating it is absolute when set."""
+    raw = os.environ.get(name)
+    if raw:
+        return _absolute_env_path(name, raw)
+    return fallback.resolve()
+
+
+def default_global_config_path() -> Path:
+    """Return the default global config path for the current user."""
+    raw = os.environ.get(GLOBAL_CONFIG_ENV)
+    if raw:
+        return _absolute_env_path(GLOBAL_CONFIG_ENV, raw)
+    base = _xdg_base("XDG_CONFIG_HOME", Path.home() / ".config")
+    return base / "ledger" / DEFAULT_GLOBAL_CONFIG_FILENAME
+
+
+def default_global_data_path() -> Path:
+    """Return the default global data path for the current user."""
+    base = _xdg_base("XDG_DATA_HOME", Path.home() / ".local" / "share")
+    return base / DEFAULT_DATA_SUBDIR
+
+
+def resolve_config_path_value(config_path: Path, raw: str) -> Path:
+    """Resolve ``[storage].data_path`` or a legacy alias against the config dir."""
+    expanded = Path(raw).expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve()
+    return (config_path.parent / expanded).resolve()
+
+
+def _data_lock_path(workspace: Workspace) -> Path:
+    """Return the absolute data lock path for the workspace."""
+    return workspace.repairledger_dir / DATA_LOCK_FILENAME
+
+
+def _init_lock_path(config_path: Path) -> Path:
+    """Return the absolute init lock path for the global config."""
+    return config_path.with_name(config_path.name + INIT_LOCK_SUFFIX)
+
+
+# ---- file locks ---------------------------------------------------------------
+
+
+class _FileLock:
+    """Inter-process file lock using ``fcntl.flock`` with a bounded wait."""
+
+    def __init__(self, path: Path, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> None:
+        self._path = path
+        self._timeout = timeout
+        self._fd: int | None = None
+        self._file: Any = None
+
+    def __enter__(self) -> _FileLock:
+        import fcntl
+        import time
+
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = open(self._path, "w", encoding="utf-8")
+        self._fd = self._file.fileno()
+        deadline = time.monotonic() + self._timeout
+        delay = 0.005
+        while True:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RepairledgerError(
+                        code="lock_timeout",
+                        message=f"Could not acquire lock within {self._timeout:.1f}s: {self._path}.",
+                        remediation=[
+                            "Wait for the other process to finish or release the lock.",
+                            f"Inspect or remove the stale lock file: {self._path}",
+                        ],
+                    ) from None
+                time.sleep(min(delay, 0.1))
+                delay = min(delay * 2, 0.1)
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        import fcntl
+
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+            self._fd = None
+
+
+def data_lock(workspace: Workspace) -> _FileLock:
+    """Return a context manager that locks the workspace's data path."""
+    return _FileLock(_data_lock_path(workspace))
+
+
+def init_lock(config_path: Path) -> _FileLock:
+    """Return a context manager that locks the global config path."""
+    return _FileLock(_init_lock_path(config_path))
+
+
 # ---- workspace discovery -----------------------------------------------------
 
 
 def workspace_root_from_context(app_ctx: AppContext) -> Path:
-    """Determine the workspace root from context.
+    """Return the invocation root for human-friendly context only.
 
-    Uses --root, then --cwd, then current directory.
+    Discovery and storage never use this value; it only sets ``Workspace.root``.
     """
     if app_ctx.root is not None:
         return app_ctx.root.resolve()
@@ -121,36 +256,67 @@ def workspace_root_from_context(app_ctx: AppContext) -> Path:
 
 
 def discover_workspace(app_ctx: AppContext) -> Workspace | None:
-    """Discover a workspace by searching upward for a config file.
+    """Discover the user-global Repairledger workspace.
 
-    Returns None if no config is found.
+    Returns None when no global config exists. When ``REPAIRLEDGER_CONFIG`` is
+    set but the file is missing, raises a structured ``config_not_found`` error.
     """
-    start = workspace_root_from_context(app_ctx)
-    locator = ledger_paths.find_config_upwards(start, REPAIRLEDGER_CONFIG_FILENAMES)
-    if locator is None:
-        return None
-    return _workspace_from_config_path(locator, start)
+    config_path = default_global_config_path()
+    if config_path.exists():
+        return _workspace_from_config_path(config_path, workspace_root_from_context(app_ctx))
+    if os.environ.get(GLOBAL_CONFIG_ENV):
+        raise RepairledgerError(
+            code="config_not_found",
+            message=f"Configured Repairledger config does not exist: {config_path}.",
+            remediation=[f"Create or correct {GLOBAL_CONFIG_ENV}."],
+        )
+    return None
 
 
 def _workspace_from_config_path(config_path: Path, root_hint: Path) -> Workspace:
-    """Create a Workspace from a discovered config file path."""
-    config_dir = config_path.parent.resolve()
+    """Build a ``Workspace`` from a discovered config file path."""
     config = _load_config_file(config_path)
+    validate_config_version(config, config_path=config_path)
 
-    # Determine repairledger_dir from config or default
     storage_cfg = config.get("storage", {})
-    if isinstance(storage_cfg, dict) and "repairledger_dir" in storage_cfg:
-        raw = str(storage_cfg["repairledger_dir"])
-        repairledger_dir = ledger_paths.resolve_config_relative_path(
-            config_path, raw, field_name="repairledger_dir"
+    if not isinstance(storage_cfg, dict):
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"[storage] must be a table in {config_path}.",
+            remediation=["Use [storage]\\ndata_path = \"...\""],
         )
+
+    raw_data_path = storage_cfg.get("data_path")
+    raw_legacy_path = storage_cfg.get("repairledger_dir")
+
+    if raw_data_path is not None:
+        if not isinstance(raw_data_path, str) or not raw_data_path.strip():
+            raise RepairledgerError(
+                code="invalid_config",
+                message="[storage].data_path must be a non-empty string.",
+                remediation=[
+                    "Set [storage] data_path to an absolute path, a ~ path, or a config-relative path."
+                ],
+            )
+        repairledger_dir = resolve_config_path_value(config_path, raw_data_path)
+    elif raw_legacy_path is not None:
+        if not isinstance(raw_legacy_path, str) or not raw_legacy_path.strip():
+            raise RepairledgerError(
+                code="invalid_config",
+                message="[storage].repairledger_dir must be a non-empty string.",
+                remediation=[
+                    "Set [storage] repairledger_dir to a relative path under the config directory."
+                ],
+            )
+        # Legacy configs treat repairledger_dir as relative to the config directory.
+        repairledger_dir = resolve_config_path_value(config_path, raw_legacy_path)
     else:
-        repairledger_dir = config_dir / DEFAULT_REPAIRLEDGER_DIR
+        repairledger_dir = default_global_data_path()
 
     storage_path = repairledger_dir / STORAGE_FILENAME
 
     return Workspace(
-        root=config_dir,
+        root=root_hint.resolve(),
         config_path=config_path,
         repairledger_dir=repairledger_dir,
         storage_path=storage_path,
@@ -159,21 +325,84 @@ def _workspace_from_config_path(config_path: Path, root_hint: Path) -> Workspace
 
 
 def _load_config_file(path: Path) -> dict[str, Any]:
-    """Load a TOML config file."""
-    raw = ledger_io.read_text(path, normalize=False)
-    return tomllib.loads(raw)
+    """Load a TOML config file with a structured error envelope."""
+    try:
+        raw = ledger_io.read_text(path, normalize=False)
+    except FileNotFoundError as exc:
+        raise RepairledgerError(
+            code="config_not_found",
+            message=f"Repairledger config not found: {path}.",
+            remediation=[f"Create the config at {path} or unset {GLOBAL_CONFIG_ENV}."],
+        ) from exc
+    except OSError as exc:
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"Cannot read Repairledger config {path}: {exc}.",
+            remediation=["Fix file permissions or remove the corrupt config."],
+        ) from exc
+    try:
+        result = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"Cannot parse Repairledger config {path}: {exc}.",
+            remediation=["Repair the TOML syntax in the config file."],
+        ) from exc
+    if not isinstance(result, dict):
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"Repairledger config {path} must be a TOML table.",
+            remediation=["Use a top-level table without an array of tables."],
+        )
+    return result
+
+
+def validate_config_version(
+    config: dict[str, Any], *, config_path: Path | None = None
+) -> None:
+    """Validate ``config_version`` in a config dict.
+
+    Missing ``config_version`` is accepted only for legacy
+    ``[storage].repairledger_dir`` configs that do not use ``data_path``. Any
+    other missing, non-integer, or unsupported value is rejected.
+    """
+    if "config_version" not in config:
+        storage = config.get("storage", {})
+        if isinstance(storage, dict) and "data_path" in storage:
+            where = f" in {config_path}" if config_path else ""
+            raise RepairledgerError(
+                code="invalid_config",
+                message=f"Repairledger config{where} must declare config_version when it uses [storage].data_path.",
+                remediation=[f"Add 'config_version = {CONFIG_VERSION}' at the top of the config."],
+            )
+        return
+    value = config["config_version"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        where = f" in {config_path}" if config_path else ""
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"Repairledger config_version{where} must be an integer.",
+            remediation=[f"Set 'config_version = {CONFIG_VERSION}' at the top of the config."],
+        )
+    if value not in SUPPORTED_CONFIG_VERSIONS:
+        where = f" in {config_path}" if config_path else ""
+        supported = ", ".join(str(v) for v in SUPPORTED_CONFIG_VERSIONS)
+        raise RepairledgerError(
+            code="unsupported_config_version",
+            message=f"Repairledger config_version{where}={value} is not supported (supported: {supported}).",
+            remediation=[f"Update the config to a supported config_version ({supported})."],
+        )
 
 
 def load_workspace(app_ctx: AppContext) -> Workspace:
-    """Discover and return a workspace, raising if not found."""
+    """Discover and return a workspace, raising if not found or invalid."""
     ws = discover_workspace(app_ctx)
     if ws is None:
         raise RepairledgerError(
-            code="no_workspace",
-            message="No repairledger workspace found. Run 'repairledger init' first.",
+            code="config_not_found",
+            message="No Repairledger config found. Run 'repairledger init' first.",
             remediation=[
-                "Run 'repairledger init' to create a workspace.",
-                "Or run from a directory inside an existing workspace.",
+                "Run 'repairledger init' to create the user-global config and data path."
             ],
         )
     return ws
@@ -182,124 +411,234 @@ def load_workspace(app_ctx: AppContext) -> Workspace:
 # ---- init --------------------------------------------------------------------
 
 
+def _non_empty_data_entries(data_dir: Path) -> list[str]:
+    """List non-lock entries inside the data dir used for ``existing_data`` checks."""
+    if not data_dir.exists():
+        return []
+    entries: list[str] = []
+    for child in sorted(data_dir.iterdir()):
+        if child.name == DATA_LOCK_FILENAME:
+            continue
+        entries.append(child.name)
+    return entries
+
+
 def initialize_project(
     *,
     project_name: str | None = None,
     repairledger_dir: str | None = None,
     hidden_config: bool = False,
     root: Path | None = None,
+    data_path: str | None = None,
+    config_path: str | None = None,
 ) -> Workspace:
-    """Initialize a new repairledger workspace."""
-    root = (root or Path.cwd()).resolve()
+    """Initialize the user-global Repairledger config and data path.
 
-    # Config filename
-    if hidden_config:
-        config_name = ".repairledger.toml"
+    ``project_name`` and ``repairledger_dir`` are deprecated compatibility
+    arguments that are accepted but ignored with a deprecation note in the
+    CLI. ``hidden_config`` is rejected because Repairledger no longer
+    supports a hidden project-local config.
+    """
+    # Resolve invocation context (for ``Workspace.root`` only).
+    invocation_root = (root or Path.cwd()).resolve()
+
+    # Resolve target config path.
+    if config_path is not None:
+        cfg_path = Path(config_path).expanduser()
+        if not cfg_path.is_absolute():
+            raise RepairledgerError(
+                code="invalid_environment_path",
+                message="--config-path must be an absolute path.",
+                remediation=["Pass an absolute path to --config-path."],
+            )
+        cfg_path = cfg_path.resolve()
     else:
-        config_name = DEFAULT_REPAIRLEDGER_CONFIG_FILENAME
-    config_path = root / config_name
+        cfg_path = default_global_config_path()
 
-    if config_path.exists():
+    if hidden_config:
         raise RepairledgerError(
-            code="already_initialized",
-            message=f"Workspace already exists: {config_path}.",
+            code="unsupported_local_config",
+            message="--hidden-config is not supported for the global Repairledger config.",
             remediation=[
-                "Remove the existing config file first, or use a different directory."
+                "Use the default global config at ~/.config/ledger/repairledger.toml."
             ],
         )
 
-    rl_dir_name = repairledger_dir or DEFAULT_REPAIRLEDGER_DIR
-    rl_dir = root / rl_dir_name
+    if data_path is not None and repairledger_dir is not None:
+        raise RepairledgerError(
+            code="conflicting_options",
+            message="Use only one of --data-path or --repairledger-dir.",
+            remediation=[
+                "Prefer --data-path; --repairledger-dir is a deprecated alias."
+            ],
+        )
 
-    # Create directories
-    rl_dir.mkdir(parents=True, exist_ok=True)
-    (rl_dir / "repairs").mkdir(exist_ok=True)
+    raw_data = data_path or repairledger_dir
+    if raw_data is not None and not raw_data.strip():
+        raise RepairledgerError(
+            code="invalid_config",
+            message="Data path must be a non-empty string.",
+            remediation=["Pass a non-empty path to --data-path."],
+        )
 
-    # Default config
-    config_data: dict[str, Any] = {
-        "ledger": {
-            "code": DEFAULT_LEDGER_CODE,
-            "name": DEFAULT_LEDGER_NAME,
-        },
-        "project": {
-            "name": str(project_name or root.name),
-        },
-        "storage": {
-            "repairledger_dir": rl_dir_name,
-        },
-    }
+    with init_lock(cfg_path):
+        if cfg_path.exists():
+            raise RepairledgerError(
+                code="already_initialized",
+                message=f"Repairledger config already exists: {cfg_path}.",
+                remediation=[
+                    "Run 'repairledger status' or edit the existing config.",
+                    "Remove the file explicitly only if you intend to reinitialize.",
+                ],
+            )
 
-    # Write config
-    _write_toml(config_path, config_data)
+        data_dir = (
+            resolve_config_path_value(cfg_path, raw_data) if raw_data else default_global_data_path()
+        )
+        storage_path = data_dir / STORAGE_FILENAME
 
-    # Write storage.yaml
-    storage_data: dict[str, Any] = {
-        "schema_version": 1,
-        "next_repair_number": 1,
-        "active_repair_id": None,
-    }
-    storage_path = rl_dir / STORAGE_FILENAME
-    yamlio.write_yaml(storage_path, storage_data, atomic=True)
+        if storage_path.exists() or (data_dir.exists() and _non_empty_data_entries(data_dir)):
+            existing = _non_empty_data_entries(data_dir)
+            raise RepairledgerError(
+                code="existing_data",
+                message=f"Repairledger data path is not empty: {data_dir}.",
+                remediation=[
+                    "Restore the matching config or choose a new --data-path.",
+                    "Do not delete or overwrite existing repair data.",
+                    f"Existing entries: {', '.join(existing) if existing else 'storage.yaml'}",
+                ],
+            )
+
+        # Create the data directory tree first.
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / DEFAULT_REPAIRS_DIRNAME).mkdir(exist_ok=True)
+        (data_dir / DEFAULT_REPORTS_DIRNAME).mkdir(exist_ok=True)
+        (data_dir / DEFAULT_EXPORTS_DIRNAME).mkdir(exist_ok=True)
+
+        # Write storage.yaml first so a failure of the config write does not
+        # leave a fresh init in a state where the next run would silently
+        # adopt the data path.
+        storage_data: dict[str, Any] = {
+            "schema_version": 1,
+            "next_repair_number": 1,
+            "active_repair_id": None,
+        }
+        try:
+            yamlio.write_yaml(storage_path, storage_data, atomic=True)
+        except Exception as exc:
+            raise RepairledgerError(
+                code="existing_data",
+                message=f"Cannot write storage.yaml at {storage_path}: {exc}.",
+                remediation=[
+                    "Remove the partial data path or choose a new --data-path.",
+                    f"Inspect {data_dir} for partial state.",
+                ],
+            ) from exc
+
+        config_data: dict[str, Any] = {
+            "config_version": CONFIG_VERSION,
+            "ledger": {
+                "code": DEFAULT_LEDGER_CODE,
+                "name": DEFAULT_LEDGER_NAME,
+            },
+            "storage": {
+                "data_path": str(data_dir),
+            },
+        }
+
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _write_toml(cfg_path, config_data)
+        except Exception:
+            # Keep the freshly created data directory so the next run reports
+            # existing_data; never silently overwrite or recreate storage.yaml.
+            raise
 
     return Workspace(
-        root=root,
-        config_path=config_path,
-        repairledger_dir=rl_dir,
+        root=invocation_root,
+        config_path=cfg_path,
+        repairledger_dir=data_dir,
         storage_path=storage_path,
         config=config_data,
     )
 
 
+def _format_toml_value(value: Any) -> str:
+    """Format a scalar value for ``_write_toml``."""
+    if isinstance(value, Path):
+        value = str(value)
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return '""'
+    return str(value)
+
+
 def _write_toml(path: Path, data: dict[str, Any]) -> None:
-    """Write a TOML file."""
+    """Write a TOML file that may contain top-level scalar keys and tables."""
     import io
 
     buf = io.StringIO()
-    for section, values in data.items():
-        buf.write(f"[{section}]\n")
-        if isinstance(values, dict):
-            for k, v in values.items():
-                if v is None:
-                    buf.write(f"#{k} =\n")
-                else:
-                    # Convert Path to string
-                    if isinstance(v, Path):
-                        v = str(v)
-                    if isinstance(v, str):
-                        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
-                        buf.write(f'{k} = "{escaped}"\n')
-                    elif isinstance(v, bool):
-                        buf.write(f"{k} = {'true' if v else 'false'}\n")
-                    else:
-                        buf.write(f"{k} = {v}\n")
+
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            buf.write(f"{key} = {_format_toml_value(value)}\n")
+    if any(not isinstance(v, dict) for v in data.values()):
         buf.write("\n")
+
+    for section, values in data.items():
+        if not isinstance(values, dict):
+            continue
+        buf.write(f"[{section}]\n")
+        for k, v in values.items():
+            buf.write(f"{k} = {_format_toml_value(v)}\n")
+        buf.write("\n")
+
     atomic.atomic_write_text(path, buf.getvalue())
 
 
 # ---- storage data ------------------------------------------------------------
 
 
-def _ensure_storage_data(workspace: Workspace) -> dict[str, Any]:
-    """Load storage.yaml, creating a default if missing."""
+def load_storage_data(workspace: Workspace) -> dict[str, Any]:
+    """Load ``storage.yaml``. Raises ``missing_storage`` if absent."""
     if not workspace.storage_path.exists():
-        data: dict[str, Any] = {
-            "schema_version": 1,
-            "next_repair_number": 1,
-            "active_repair_id": None,
-        }
-        yamlio.write_yaml(workspace.storage_path, data, atomic=True)
-        return data
-    return cast(dict[str, Any], yamlio.load_yaml_object(workspace.storage_path))
+        raise RepairledgerError(
+            code="missing_storage",
+            message=f"storage.yaml not found at {workspace.storage_path}.",
+            remediation=[
+                f"Run 'repairledger init' to create {workspace.repairledger_dir}."
+            ],
+        )
+    try:
+        data = yamlio.load_yaml_object(workspace.storage_path)
+    except Exception as exc:
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"Cannot read storage.yaml at {workspace.storage_path}: {exc}.",
+            remediation=["Repair storage.yaml or restore from backup."],
+        ) from exc
+    if not isinstance(data, dict):
+        raise RepairledgerError(
+            code="invalid_config",
+            message=f"storage.yaml at {workspace.storage_path} must be a mapping.",
+            remediation=["Replace storage.yaml with a valid Repairledger storage object."],
+        )
+    return cast(dict[str, Any], data)
 
 
 def storage_data(workspace: Workspace) -> dict[str, Any]:
-    """Load storage.yaml data."""
-    return _ensure_storage_data(workspace)
+    """Load storage.yaml data; raises ``missing_storage`` if absent."""
+    return load_storage_data(workspace)
 
 
 def save_storage_data(workspace: Workspace, data: dict[str, Any]) -> None:
-    """Write storage.yaml atomically."""
-    yamlio.write_yaml(workspace.storage_path, data, atomic=True)
+    """Write storage.yaml atomically under the data lock."""
+    with data_lock(workspace):
+        yamlio.write_yaml(workspace.storage_path, data, atomic=True)
 
 
 # ---- repair ID allocation ----------------------------------------------------
@@ -307,19 +646,20 @@ def save_storage_data(workspace: Workspace, data: dict[str, Any]) -> None:
 
 def preview_repair_id(workspace: Workspace) -> str:
     """Return the next repair ID without allocating it."""
-    data = _ensure_storage_data(workspace)
+    data = load_storage_data(workspace)
     next_num = int(data.get("next_repair_number", 1))
     return format_repair_id(next_num)
 
 
 def allocate_repair_id(workspace: Workspace) -> str:
     """Allocate and return the next repair ID, incrementing the counter."""
-    data = _ensure_storage_data(workspace)
-    next_num = int(data.get("next_repair_number", 1))
-    repair_id = format_repair_id(next_num)
-    data["next_repair_number"] = next_num + 1
-    save_storage_data(workspace, data)
-    return repair_id
+    with data_lock(workspace):
+        data = load_storage_data(workspace)
+        next_num = int(data.get("next_repair_number", 1))
+        repair_id = format_repair_id(next_num)
+        data["next_repair_number"] = next_num + 1
+        yamlio.write_yaml(workspace.storage_path, data, atomic=True)
+        return repair_id
 
 
 # ---- active repair -----------------------------------------------------------
@@ -327,7 +667,7 @@ def allocate_repair_id(workspace: Workspace) -> str:
 
 def get_active_repair_id(workspace: Workspace) -> str | None:
     """Return the active repair ID, or None."""
-    data = _ensure_storage_data(workspace)
+    data = load_storage_data(workspace)
     value = data.get("active_repair_id")
     if value is None:
         return None
@@ -335,10 +675,11 @@ def get_active_repair_id(workspace: Workspace) -> str | None:
 
 
 def set_active_repair_id(workspace: Workspace, repair_id: str | None) -> None:
-    """Set the active repair ID."""
-    data = _ensure_storage_data(workspace)
-    data["active_repair_id"] = repair_id
-    save_storage_data(workspace, data)
+    """Set the active repair ID under the data lock."""
+    with data_lock(workspace):
+        data = load_storage_data(workspace)
+        data["active_repair_id"] = repair_id
+        yamlio.write_yaml(workspace.storage_path, data, atomic=True)
 
 
 def activate_repair(workspace: Workspace, repair_id: str) -> Repair:
@@ -354,7 +695,7 @@ def activate_repair(workspace: Workspace, repair_id: str) -> Repair:
 
 def repairs_dir(workspace: Workspace) -> Path:
     """Return the repairs directory."""
-    return workspace.repairledger_dir / "repairs"
+    return workspace.repairledger_dir / DEFAULT_REPAIRS_DIRNAME
 
 
 def repair_dir(workspace: Workspace, repair_id: str) -> Path:
@@ -392,6 +733,11 @@ def versions_dir(repair_dir_path: Path) -> Path:
 def version_snapshot_dir(repair_dir_path: Path, version: int) -> Path:
     """Return the directory for a specific version snapshot."""
     return versions_dir(repair_dir_path) / version_label(version)
+
+
+def exports_dir(workspace: Workspace) -> Path:
+    """Return the exports directory under the data path."""
+    return workspace.repairledger_dir / DEFAULT_EXPORTS_DIRNAME
 
 
 # ---- resolve repair ID -------------------------------------------------------
@@ -584,7 +930,7 @@ def create_repair(
             snap_comp.parent.mkdir(exist_ok=True)
             atomic.atomic_write_text(snap_comp, text, normalize=False, fsync=False)
 
-    # Set as active
+    # Set as active (uses data lock)
     set_active_repair_id(workspace, repair_id)
 
     repair = Repair(
@@ -1181,6 +1527,9 @@ def doctor(workspace: Workspace) -> dict[str, Any]:
 
     if not workspace.repairledger_dir.exists():
         issues.append(f"Storage directory not found: {workspace.repairledger_dir}")
+    elif _non_empty_data_entries(workspace.repairledger_dir):
+        # Only check storage.yaml when the directory already has content.
+        pass
 
     if not workspace.storage_path.exists():
         issues.append(f"Storage file not found: {workspace.storage_path}")
@@ -1231,6 +1580,7 @@ def collect_inventory(workspace: Workspace) -> dict[str, Any]:
 
     return {
         "config_path": str(workspace.config_path),
+        "data_path": str(workspace.repairledger_dir),
         "storage_path": str(workspace.storage_path),
         "repair_count": len(repairs_list),
         "repairs": repairs_list,
@@ -1244,17 +1594,27 @@ def compute_next_action(
     workspace: Workspace,
     repair_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute the next recommended action for an agent."""
-    # No workspace?
-    if not discover_workspace(
-        AppContext(root=workspace.root, cwd=None, json_output=False)
-    ):
+    """Compute the next recommended action for an agent.
+
+    Read-only: never creates files. Uses ``workspace.config_path`` and
+    ``workspace.storage_path`` directly to detect missing or initialized state.
+    """
+    if not workspace.config_path.exists():
         return {
             "repair_id": None,
             "next_item": "init",
             "component": None,
-            "reason": "No workspace config exists. Run 'repairledger init'.",
+            "reason": "No Repairledger config exists. Run 'repairledger init'.",
             "next_command": "repairledger init",
+        }
+
+    if not workspace.storage_path.exists():
+        return {
+            "repair_id": None,
+            "next_item": "doctor",
+            "component": None,
+            "reason": "Global config exists but storage.yaml is missing.",
+            "next_command": "repairledger doctor",
         }
 
     r_dir = repairs_dir(workspace)
@@ -1351,3 +1711,50 @@ def compute_next_action(
         "reason": "All actions complete. Export the aggregate report.",
         "next_command": "repairledger report export",
     }
+
+
+# ---- multi-repair mutation guard --------------------------------------------
+
+
+def require_explicit_repair(
+    workspace: Workspace,
+    *,
+    repair_id: str | None,
+    command: str,
+) -> str:
+    """Resolve a repair ID and reject ambiguous mutations when multiple repairs exist.
+
+    A global ``active_repair_id`` is a convenience for read-only navigation
+    and the single-repair case. Mutating commands that pass ``repair_id=None``
+    while more than one repair exists must be rejected with
+    ``ambiguous_repair`` to prevent one agent from mutating another agent's
+    repair.
+    """
+    if repair_id is not None:
+        return normalize_repair_selector(repair_id, ledger_code=workspace.ledger_code)
+
+    if not workspace.storage_path.exists():
+        # Fall through to the standard error envelope.
+        return resolve_repair_id(workspace, None)
+
+    try:
+        data = load_storage_data(workspace)
+        all_repairs = list_repairs(workspace)
+    except RepairledgerError:
+        return resolve_repair_id(workspace, None)
+
+    if len(all_repairs) <= 1:
+        return resolve_repair_id(workspace, None)
+
+    active = data.get("active_repair_id")
+    raise RepairledgerError(
+        code="ambiguous_repair",
+        message=(
+            f"{command} requires an explicit --repair REPAIR_ID when multiple repairs exist "
+            f"(active repair '{active}' is advisory only)."
+        ),
+        remediation=[
+            "Pass --repair REPAIR_ID to disambiguate the target repair.",
+            "Use 'repairledger repair list' to inspect available repairs.",
+        ],
+    )

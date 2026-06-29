@@ -105,3 +105,17 @@ RENDERED_REPAIR_SCHEMA = "repairledger.rendered_repair.v1"
 REPAIRLEDGER_REPORT_SCHEMA = "repairledger.report.v1"
 DEFAULT_REPORT_STATUSES = {"new", "observed", "triaged"}
 REPAIRLEDGER_BUNDLE_SCHEMA = "repairledger.structured_repair.v1"
+
+# Global config / data path constants
+GLOBAL_CONFIG_ENV = "REPAIRLEDGER_CONFIG"
+DEFAULT_CONFIG_SUBDIR = "ledger"
+DEFAULT_GLOBAL_CONFIG_FILENAME = "repairledger.toml"
+DEFAULT_DATA_SUBDIR = "ledger/repairledger"
+DEFAULT_EXPORTS_DIRNAME = "exports"
+DEFAULT_REPORTS_DIRNAME = "reports"
+DEFAULT_REPAIRS_DIRNAME = "repairs"
+DATA_LOCK_FILENAME = ".repairledger.lock"
+INIT_LOCK_SUFFIX = ".lock"
+LOCK_TIMEOUT_SECONDS = 10.0
+SUPPORTED_CONFIG_VERSIONS: tuple[int, ...] = (1,)
+CONFIG_VERSION = 1

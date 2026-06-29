@@ -207,9 +207,10 @@ def export_repair(
 ) -> dict[str, Any]:
     """Export a repair Markdown artifact to a file.
 
-    Default output: WORKSPACE_ROOT/repair-0001.md
+    Default output: ``<data path>/exports/<repair_id>.md``. Pass ``--out`` to
+    override the destination. The parent directory is created if missing.
     """
-    from repairledger.storage import load_repair
+    from repairledger.storage import exports_dir, load_repair
 
     repair = load_repair(workspace, repair_id)
     rendered = render_repair_markdown(
@@ -221,7 +222,7 @@ def export_repair(
     if out is not None:
         out_path = Path(out)
     else:
-        out_path = workspace.root / f"{repair.repair_id}.md"
+        out_path = exports_dir(workspace) / f"{repair.repair_id}.md"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(rendered)

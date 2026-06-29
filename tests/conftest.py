@@ -1,44 +1,53 @@
-"""Shared fixtures for repairledger tests."""
+"""Shared fixtures for repairledger tests.
+
+The autouse ``isolated_global_repairledger`` fixture ensures every test runs
+with ``HOME``, ``XDG_CONFIG_HOME``, and ``XDG_DATA_HOME`` pointed at a
+temporary directory, and clears ``REPAIRLEDGER_CONFIG``. Tests must never
+touch the real user home.
+"""
 
 from __future__ import annotations
 
-import os
-import tempfile
-from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from repairledger.models import AppContext
+
+@pytest.fixture(autouse=True)
+def isolated_global_repairledger(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> dict[str, Path]:
+    """Point all XDG/HOME variables at ``tmp_path`` for the duration of the test."""
+    config_home = tmp_path / "xdg-config"
+    data_home = tmp_path / "xdg-data"
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.delenv("REPAIRLEDGER_CONFIG", raising=False)
+    return {
+        "home": home,
+        "config_home": config_home,
+        "data_home": data_home,
+        "config_path": config_home / "ledger" / "repairledger.toml",
+        "data_path": data_home / "ledger" / "repairledger",
+    }
 
 
 @pytest.fixture
-def tmp_workspace() -> Generator[tuple[Path, Path]]:
-    """Create a temporary workspace with an initialized repairledger."""
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        original = Path.cwd()
-        os.chdir(tmp_path)
-
-        from repairledger.storage import initialize_project
-
-        ws = initialize_project(project_name="test-project")
-
-        yield tmp_path, ws.repairledger_dir
-
-        os.chdir(original)
-
-
-@pytest.fixture
-def app_context(tmp_path: Path) -> AppContext:
+def app_context(tmp_path: Path):
     """Create a default AppContext pointing at a temp directory."""
+    from repairledger.models import AppContext
+
     return AppContext(root=tmp_path, cwd=None, json_output=False)
 
 
 @pytest.fixture
-def json_app_context(tmp_path: Path) -> AppContext:
+def json_app_context(tmp_path: Path):
     """Create a JSON-output AppContext."""
+    from repairledger.models import AppContext
+
     return AppContext(root=tmp_path, cwd=None, json_output=True)
 
 

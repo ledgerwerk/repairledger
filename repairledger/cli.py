@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json as json_module
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ from repairledger.storage import (
     load_repair,
     load_workspace,
     repair_status_counts,
+    require_explicit_repair,
     resolve_repair_id,
     set_component,
     set_repair_status,
@@ -120,9 +122,16 @@ def _handle_error(command: str, error: RepairledgerError) -> None:
 def _main_callback(
     ctx: typer.Context,
     root: str | None = typer.Option(
-        None, "--root", help="Root directory for the workspace."
+        None,
+        "--root",
+        help=(
+            "Deprecated: invocation context only. Repairledger no longer has a "
+            "workspace root; use --cwd for invocation context."
+        ),
     ),
-    cwd: str | None = typer.Option(None, "--cwd", help="Current working directory."),
+    cwd: str | None = typer.Option(
+        None, "--cwd", help="Current working directory (invocation context only)."
+    ),
     json: bool = typer.Option(False, "--json", help="Output JSON envelopes."),
     version: bool = typer.Option(False, "--version", help="Show version and exit."),
 ) -> None:
@@ -132,6 +141,12 @@ def _main_callback(
     _global_root = root
     _global_cwd = cwd
 
+    if root is not None:
+        print(
+            "warning: --root is deprecated and only affects invocation context.",
+            file=sys.stderr,
+        )
+
     if version:
         print(f"repairledger {__version__}")
         raise typer.Exit(code=0)
@@ -140,25 +155,58 @@ def _main_callback(
     ctx.meta["json"] = json
 
 
-# ---- init --------------------------------------------------------------------
+def _is_config_override_set() -> bool:
+    """Return True if the explicit REPAIRLEDGER_CONFIG override is set."""
+    from repairledger.constants import GLOBAL_CONFIG_ENV
+
+    return bool(os.environ.get(GLOBAL_CONFIG_ENV))
 
 
 @app.command()
 def init(
     project_name: str | None = typer.Option(
-        None, "--project-name", help="Project name."
+        None,
+        "--project-name",
+        help="Deprecated compatibility option; ignored.",
     ),
     repairledger_dir: str | None = typer.Option(
-        None, "--repairledger-dir", help="Storage directory name."
+        None,
+        "--repairledger-dir",
+        help="Deprecated alias for --data-path.",
     ),
     hidden_config: bool = typer.Option(
         False,
         "--hidden-config",
-        help="Use .repairledger.toml instead of repairledger.toml.",
+        help="Unsupported. Rejected because Repairledger is user-global.",
+    ),
+    data_path: str | None = typer.Option(
+        None,
+        "--data-path",
+        help="Global data directory for repair observations.",
+    ),
+    config_path: str | None = typer.Option(
+        None,
+        "--config-path",
+        help="Absolute path to a custom global config file.",
     ),
 ) -> None:
-    """Initialize a new repairledger workspace."""
+    """Initialize the user-global Repairledger config and data path."""
     command = "init"
+    if project_name is not None:
+        print(
+            "warning: --project-name is deprecated and ignored.",
+            file=sys.stderr,
+        )
+    if repairledger_dir is not None and data_path is not None:
+        e = RepairledgerError(
+            code="conflicting_options",
+            message="Use only one of --data-path or --repairledger-dir.",
+            remediation=[
+                "Prefer --data-path; --repairledger-dir is a deprecated alias."
+            ],
+        )
+        _handle_error(command, e)
+        return
     try:
         ctx = _app_ctx()
         ws = initialize_project(
@@ -166,18 +214,20 @@ def init(
             repairledger_dir=repairledger_dir,
             hidden_config=hidden_config,
             root=ctx.root or ctx.cwd,
+            data_path=data_path,
+            config_path=config_path,
         )
         _handle_result(
             command,
             {
                 "config": str(ws.config_path),
-                "storage": str(ws.repairledger_dir),
+                "data_path": str(ws.repairledger_dir),
+                "storage": str(ws.storage_path),
                 "status": "initialized",
             },
         )
     except RepairledgerError as e:
         _handle_error(command, e)
-
 
 # ---- status ------------------------------------------------------------------
 
@@ -188,17 +238,25 @@ def status(
         False, "--check", help="Exit with code 1 if workspace is unhealthy."
     ),
 ) -> None:
-    """Show workspace status."""
+    """Show workspace status.
+
+    Read-only: never creates storage.yaml or directories. A missing config
+    reports ``workspace: false``; an invalid or missing config in combination
+    with ``REPAIRLEDGER_CONFIG`` set produces a structured error envelope.
+    """
     command = "status"
     try:
         ws = load_workspace(_app_ctx())
-    except RepairledgerError:
-        if _global_json:
-            print(_json_result(command, {"workspace": False}))
-        else:
-            print("Workspace: not initialized")
-        if check:
-            raise typer.Exit(code=1) from None
+    except RepairledgerError as e:
+        if e.code == "config_not_found" and not _is_config_override_set():
+            if _global_json:
+                print(_json_result(command, {"workspace": False}))
+            else:
+                print("Repairledger: not initialized")
+            if check:
+                raise typer.Exit(code=1) from None
+            return
+        _handle_error(command, e)
         return
 
     counts = repair_status_counts(ws)
@@ -207,15 +265,17 @@ def status(
         result = {
             "workspace": True,
             "config": str(ws.config_path),
+            "data_path": str(ws.repairledger_dir),
             "storage": str(ws.storage_path),
             "active_repair": get_active_repair_id(ws),
             "repairs": counts,
         }
         print(_json_result(command, result))
     else:
-        print(f"Workspace: {ws.root}")
+        print("Repairledger: initialized")
         print(f"Config: {ws.config_path}")
-        print(f"Storage: {ws.repairledger_dir}")
+        print(f"Data path: {ws.repairledger_dir}")
+        print(f"Storage: {ws.storage_path}")
         total = sum(counts.values())
         print(f"Repairs: {total}")
         for status_key, count in sorted(counts.items()):
@@ -227,10 +287,11 @@ def status(
         if not ws.config_path.exists():
             issues.append("Config file missing")
         if not ws.repairledger_dir.exists():
-            issues.append("Storage directory missing")
+            issues.append("Data directory missing")
+        if not ws.storage_path.exists():
+            issues.append("Storage file missing")
         if issues:
             raise typer.Exit(code=1)
-
 
 # ---- info --------------------------------------------------------------------
 
@@ -347,20 +408,23 @@ def next_action_cmd(
     command = "next-action"
     try:
         ws = load_workspace(_app_ctx())
-    except RepairledgerError:
-        result = {
-            "repair_id": None,
-            "next_item": "init",
-            "component": None,
-            "reason": "No workspace config exists.",
-            "next_command": "repairledger init",
-        }
-        if _global_json:
-            print(_json_result(command, result))
-        else:
-            for k, v in result.items():
-                if v is not None:
-                    print(f"{k}: {v}")
+    except RepairledgerError as e:
+        if e.code == "config_not_found" and not _is_config_override_set():
+            result = {
+                "repair_id": None,
+                "next_item": "init",
+                "component": None,
+                "reason": "No workspace config exists.",
+                "next_command": "repairledger init",
+            }
+            if _global_json:
+                print(_json_result(command, result))
+            else:
+                for k, v in result.items():
+                    if v is not None:
+                        print(f"{k}: {v}")
+            return
+        _handle_error(command, e)
         return
 
     action = compute_next_action(ws, repair_id)
@@ -632,7 +696,7 @@ def status_cmd(
     command = "repair status"
     try:
         ws = load_workspace(_app_ctx())
-        rid = resolve_repair_id(ws, repair_id or repair)
+        rid = require_explicit_repair(ws, repair_id=repair_id or repair, command=command)
         rep = load_repair(ws, rid)
 
         # Validate guardrails for observed
@@ -658,8 +722,6 @@ def status_cmd(
         )
     except RepairledgerError as e:
         _handle_error(command, e)
-
-
 # ---- repair archive ----------------------------------------------------------
 
 
@@ -675,7 +737,7 @@ def archive(
     command = "repair archive"
     try:
         ws = load_workspace(_app_ctx())
-        rid = resolve_repair_id(ws, repair_id or repair)
+        rid = require_explicit_repair(ws, repair_id=repair_id or repair, command=command)
         rep = load_repair(ws, rid)
         updated = set_repair_status(ws, rep, "archived", reason=reason)
         _handle_result(
@@ -688,7 +750,6 @@ def archive(
         )
     except RepairledgerError as e:
         _handle_error(command, e)
-
 
 # ---- repair build ------------------------------------------------------------
 
@@ -711,7 +772,7 @@ def build(
     command = "repair build"
     try:
         ws = load_workspace(_app_ctx())
-        rid = resolve_repair_id(ws, repair_id or repair)
+        rid = require_explicit_repair(ws, repair_id=repair_id or repair, command=command)
         out_path = Path(out) if out else None
         result = render_build_repair(
             ws,
@@ -729,7 +790,6 @@ def build(
                 print(f"Output: {result['out_path']}")
     except RepairledgerError as e:
         _handle_error(command, e)
-
 
 # ---- repair export -----------------------------------------------------------
 
@@ -1021,7 +1081,7 @@ def component_set_cmd(
     command = "repair component set"
     try:
         ws = load_workspace(_app_ctx())
-        rid = resolve_repair_id(ws, repair_id)
+        rid = require_explicit_repair(ws, repair_id=repair_id, command=command)
         rep = load_repair(ws, rid)
         content = read_input_text(text, Path(file) if file else None, stdin=stdin)
 
@@ -1042,7 +1102,6 @@ def component_set_cmd(
     except RepairledgerError as e:
         _handle_error(command, e)
 
-
 # ---- repair component append -------------------------------------------------
 
 
@@ -1059,7 +1118,7 @@ def component_append_cmd(
     command = "repair component append"
     try:
         ws = load_workspace(_app_ctx())
-        rid = resolve_repair_id(ws, repair_id)
+        rid = require_explicit_repair(ws, repair_id=repair_id, command=command)
         rep = load_repair(ws, rid)
         content = read_input_text(text, Path(file) if file else None, stdin=stdin)
 
@@ -1079,7 +1138,6 @@ def component_append_cmd(
                 print(f"{k}: {v}")
     except RepairledgerError as e:
         _handle_error(command, e)
-
 
 # ---- report build ------------------------------------------------------------
 
